@@ -11,7 +11,7 @@ from .base import BaseCollector
 logger = logging.getLogger(__name__)
 
 FRED_SERIES = [
-    "FEDFUNDS", "SOFR", "DGS2", "DGS10", "DGS30", "T10Y2Y", "T10YIE",
+    "FEDFUNDS", "SOFR", "DGS2", "DGS10", "DGS30", "T10Y2Y", "T10YIE", "T5YIE",  # 🆕 确保加入 T5YIE
     "CPIAUCSL", "CPILFESL", "PCEPI", "UNRATE", "PAYEMS", "M2SL",
     "WALCL", "RRPONTSYD", "DTWEXBGS", "BAMLH0A0HYM2", "BAMLC0A0CM",
 ]

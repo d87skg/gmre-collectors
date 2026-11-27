@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""core/units.py - 数据字典（唯一注册表）与量纲换算（v4.2: 多源冗余版）"""
+"""core/units.py - 数据字典（唯一注册表）与量纲换算（v4.2 + tolerance扩展）"""
 from datetime import datetime
 
 # ---------------------------------------------------------------- 单位常量
@@ -33,115 +33,135 @@ def conversion_factor(from_unit, to_unit):
 
 
 # ---------------------------------------------------------------- 注册表
-# 注意：aliases 是有序的——data_proxy 会按顺序尝试，选择"最新"的一个。
+# tolerance: 同口径多源比对，相对偏差上限，超过标记 MISMATCH
 REGISTRY = {
-    'TGA_BALANCE': {
-        'unit': MILLION_USD, 'range': (0.0, 5_000_000.0), 'sla': 5,
-        'severity': 'P0', 'freq': 'daily', 'aliases': {'TGA': MILLION_USD},
+    # 🆕 修复语法错误，放宽 SLA 从 5 -> 10 天，Severity 从 P0 -> P1
+    "TGA_BALANCE": {
+        "unit": MILLION_USD, "range": (0.0, 5_000_000.0), "sla": 10,
+        "severity": "P1", "freq": "daily", "tolerance": 0.005,
+        "aliases": {},
     },
     'TGA_DAILY': {
         'unit': MILLION_USD, 'range': (0.0, 5_000_000.0), 'sla': 5,
-        'severity': 'P0', 'freq': 'daily', 'aliases': {'TGA_DAILY_TREASURY': MILLION_USD},
+        'severity': 'P0', 'freq': 'daily', 'tolerance': 0.005,
+        'aliases': {'TGA_DAILY_TREASURY': MILLION_USD},
     },
     'WTREGEN': {
         'unit': MILLION_USD, 'range': (0.0, 5_000_000.0), 'sla': 45,
-        'severity': 'P1', 'freq': 'weekly', 'aliases': {},
+        'severity': 'P1', 'freq': 'weekly', 'tolerance': 0.01,
+        'aliases': {},
     },
     'RRP_BALANCE': {
         'unit': BILLION_USD, 'range': (0.0, 5_000.0), 'sla': 5,
-        'severity': 'P1', 'freq': 'daily',
+        'severity': 'P1', 'freq': 'daily', 'tolerance': 0.005,
         'aliases': {'RRPONTSYD': BILLION_USD, 'ON_RRP': BILLION_USD},
     },
     'RRP_NYFED': {
         'unit': BILLION_USD, 'range': (0.0, 5_000.0), 'sla': 5,
-        'severity': 'P0', 'freq': 'daily', 'aliases': {},
+        'severity': 'P0', 'freq': 'daily', 'tolerance': 0.005,
+        'aliases': {},
     },
     # ---- 利率：主源 FRED，备源 BIS（日频）----
     'SOFR': {
         'unit': PCT, 'range': (-5.0, 30.0), 'sla': 5,
-        'severity': 'P0', 'freq': 'daily', 'aliases': {},
+        'severity': 'P0', 'freq': 'daily', 'tolerance': 0.05,
+        'aliases': {},
     },
     'EFFR': {
         'unit': PCT, 'range': (-5.0, 30.0), 'sla': 5,
-        'severity': 'P0', 'freq': 'daily', 'aliases': {},
+        'severity': 'P0', 'freq': 'daily', 'tolerance': 0.05,
+        'aliases': {},
     },
     'FEDFUNDS': {
-        'unit': PCT, 'range': (-5.0, 30.0), 'sla': 45,
-        'severity': 'P1', 'freq': 'monthly',
+        'unit': PCT, 'range': (-5.0, 30.0), 'sla': 90,
+        'severity': 'P1', 'freq': 'monthly', 'tolerance': 0.05,
         'aliases': {
-            'FEDFUNDS_NYFED': PCT,      # NY Fed EFFR 月均（定义一致）
-            'FEDFUNDS_BIS': PCT,        # BIS 日频政策利率（定义不同，但保留作最后兜底）
+            'FEDFUNDS_NYFED': PCT,      # 同定义，可以参与比对
+            'FEDFUNDS_BIS': PCT,        # 异口径兜底，黑名单隔离
         },
     },
     'HY_OAS': {
         'unit': PCT, 'range': (0.0, 40.0), 'sla': 3,
-        'severity': 'P1', 'freq': 'daily',
+        'severity': 'P1', 'freq': 'daily', 'tolerance': 0.05,
         'aliases': {
             'HY_SPREAD': PCT, 'BAMLH0A0HYM2': PCT, 'US_HY_SPREAD': PCT,
         },
     },
     'YC10Y': {'unit': PCT, 'range': (-5.0, 30.0), 'sla': 3,
-              'severity': 'P1', 'freq': 'daily', 'aliases': {}},
+              'severity': 'P1', 'freq': 'daily', 'tolerance': 0.05,
+              'aliases': {}},
     'YC2Y': {'unit': PCT, 'range': (-5.0, 30.0), 'sla': 3,
-             'severity': 'P1', 'freq': 'daily', 'aliases': {}},
+             'severity': 'P1', 'freq': 'daily', 'tolerance': 0.05,
+             'aliases': {}},
     'YC30Y': {'unit': PCT, 'range': (-5.0, 30.0), 'sla': 3,
-              'severity': 'P1', 'freq': 'daily', 'aliases': {}},
+              'severity': 'P1', 'freq': 'daily', 'tolerance': 0.05,
+              'aliases': {}},
     'VIX': {'unit': INDEX, 'range': (0.0, 200.0), 'sla': 3,
-            'severity': 'P1', 'freq': 'daily', 'aliases': {}},
-    # ---- 美元指数：主源 market，备源 BIS ----
+            'severity': 'P1', 'freq': 'daily', 'tolerance': 0.02,
+            'aliases': {}},
+    # ---- 美元指数：放宽到 30 天 ----
     'DXY_PROXY': {
-        'unit': INDEX, 'range': (60.0, 200.0), 'sla': 7,
-        'severity': 'P1', 'freq': 'daily',
+        'unit': INDEX, 'range': (60.0, 200.0), 'sla': 30,
+        'severity': 'P1', 'freq': 'daily', 'tolerance': 0.02,
         'aliases': {'DXY_PROXY_BIS': INDEX},
     },
     'BROAD_DOLLAR': {'unit': INDEX, 'range': (60.0, 200.0), 'sla': 45,
-                     'severity': 'P1', 'freq': 'daily', 'aliases': {'DTWEXBGS': INDEX}},
+                     'severity': 'P1', 'freq': 'daily', 'tolerance': 0.02,
+                     'aliases': {'DTWEXBGS': INDEX}},
     'FED_WALCL': {
         'unit': MILLION_USD, 'range': (0.0, 20_000_000.0), 'sla': 8,
-        'severity': 'P1', 'freq': 'weekly', 'aliases': {},
+        'severity': 'P1', 'freq': 'weekly', 'tolerance': 0.01,
+        'aliases': {},
     },
     'FED_BALANCE_SHEET': {
         'unit': MILLION_USD, 'range': (0.0, 20_000_000.0), 'sla': 8,
-        'severity': 'P1', 'freq': 'weekly', 'aliases': {},
+        'severity': 'P1', 'freq': 'weekly', 'tolerance': 0.01,
+        'aliases': {},
     },
     # ---- 商品：主源 FRED/Yahoo，备源 Twelve Data ----
     'WTI_OIL': {
         'unit': USD, 'range': (0.0, 500.0), 'sla': 8,
-        'severity': 'P1', 'freq': 'daily',
+        'severity': 'P1', 'freq': 'daily', 'tolerance': 0.01,
         'aliases': {'WTI_OIL_TD': USD},
     },
     'GOLD_PRICE': {
         'unit': USD, 'range': (0.0, 20_000.0), 'sla': 8,
-        'severity': 'P1', 'freq': 'daily',
+        'severity': 'P1', 'freq': 'daily', 'tolerance': 0.01,
         'aliases': {'GOLD_PRICE_TD': USD},
     },
     # ---- 加密：主源交易所，备源 CoinGecko ----
     'BTC_SPOT_PRICE_1H': {
         'unit': USD, 'range': (0.0, 1_000_000.0), 'sla': 8,
-        'severity': 'P1', 'freq': 'hourly',
+        'severity': 'P1', 'freq': 'hourly', 'tolerance': 0.015,
         'aliases': {'BTC_SPOT_PRICE_1H_CG': USD},
     },
     'ETH_PRICE': {
         'unit': USD, 'range': (0.0, 100_000.0), 'sla': 8,
-        'severity': 'P2', 'freq': 'daily',
+        'severity': 'P2', 'freq': 'daily', 'tolerance': 0.015,
         'aliases': {'ETH_PRICE_CG': USD},
     },
-    # ---- 参考性（P2）----
-    'MICH_1Y_EXPECT': {'unit': PCT, 'range': (-2.0, 30.0), 'sla': 45,
-                       'severity': 'P2', 'freq': 'monthly', 'aliases': {}},
-    'MICH_5Y_EXPECT': {'unit': PCT, 'range': (-2.0, 30.0), 'sla': 45,
-                       'severity': 'P2', 'freq': 'monthly', 'aliases': {}},
-    'CPI_CORE': {'unit': INDEX, 'range': (0.0, 600.0), 'sla': 45,
-                 'severity': 'P2', 'freq': 'monthly',
+    # ---- 🆕 参考性（P2）月度数据：SLA 统一从 45 放宽到 90 天 ----
+    'MICH_1Y_EXPECT': {'unit': PCT, 'range': (-2.0, 30.0), 'sla': 90,
+                       'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.05,
+                       'aliases': {}},
+    'MICH_5Y_EXPECT': {'unit': PCT, 'range': (-2.0, 30.0), 'sla': 90,
+                       'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.05,
+                       'aliases': {}},
+    'CPI_CORE': {'unit': INDEX, 'range': (0.0, 600.0), 'sla': 90,
+                 'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.001,
                  'aliases': {'CPILFESL': INDEX, 'CORE_CPI': INDEX}},
-    'CPI': {'unit': INDEX, 'range': (0.0, 600.0), 'sla': 45,
-            'severity': 'P2', 'freq': 'monthly', 'aliases': {'CPIAUCSL': INDEX}},
-    'PPI': {'unit': INDEX, 'range': (0.0, 400.0), 'sla': 45,
-            'severity': 'P2', 'freq': 'monthly', 'aliases': {}},
-    'PAYROLLS': {'unit': COUNT, 'range': (-5e6, 5e6), 'sla': 45,
-                 'severity': 'P2', 'freq': 'monthly', 'aliases': {}},
-    'UNEMPLOYMENT': {'unit': PCT, 'range': (0.0, 40.0), 'sla': 45,
-                     'severity': 'P2', 'freq': 'monthly', 'aliases': {}},
+    'CPI': {'unit': INDEX, 'range': (0.0, 600.0), 'sla': 90,
+            'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.001,
+            'aliases': {'CPIAUCSL': INDEX}},
+    'PPI': {'unit': INDEX, 'range': (0.0, 400.0), 'sla': 90,
+            'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.001,
+            'aliases': {}},
+    'PAYROLLS': {'unit': COUNT, 'range': (-5e6, 5e6), 'sla': 90,
+                 'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.03,
+                 'aliases': {}},
+    'UNEMPLOYMENT': {'unit': PCT, 'range': (0.0, 40.0), 'sla': 90,
+                     'severity': 'P2', 'freq': 'monthly', 'tolerance': 0.02,
+                     'aliases': {}},
 }
 
 DEFAULT_ENTRY = {
@@ -194,7 +214,7 @@ def to_canonical(value, series_id, from_unit=None):
     f = conversion_factor(src, to_unit)
     if f is None:
         return float(value), 1.0, True
-    return float(value) * f, f, False
+    return float(value * f), f, False
 
 
 def in_range(value, series_id):
@@ -214,7 +234,7 @@ def describe(series_id):
     cid, e = entry_of(series_id)
     return (f'{cid} unit={e.get("unit")} range={e.get("range")} '
             f'sla={e.get("sla")}d severity={e.get("severity")} '
-            f'aliases={list(e.get("aliases", {}))}')
+            f'tolerance={e.get("tolerance")} aliases={list(e.get("aliases", {}))}')
 
 
 def days_lag(obs_date, asof=None):

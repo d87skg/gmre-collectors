@@ -1,4 +1,5 @@
-"""engines_v2/engine_liq.py - 全球流动性引擎（净流动性增强版·时间截面严格对齐）"""
+# -*- coding: utf-8 -*-
+"""engines_v2/engine_liq.py - 全球流动性引擎（净流动性增强版·终极修复版）"""
 import sys, os
 import sqlite3
 import pandas as pd
@@ -13,16 +14,29 @@ DB_PATH = os.environ.get('GMRE_DB_PATH', 'data/macro.db')
 
 from core import data_proxy   # 唯一取数入口
 
+# 任一序列最新观测距 asof 超过该天数，整块判 stale（数据盲区，不许硬算）
+ASOF_MAX_LAG = 15
 
-def _load_single(conn, series_id, lookback=200):
-    """加载单个 series —— 下沉到 core.data_proxy"""
-    s = data_proxy.load_for_engine(conn, series_id, lookback, as_index='str')
-    try:
-        s.index = pd.to_datetime(s.index, errors='coerce').strftime('%Y-%m-%d')
-    except Exception:
-        pass
-    s.name = series_id
+
+def _load_single(conn, series_id, lookback=200, asof=None):
+    s = data_proxy.load_for_engine(conn, series_id, lookback, as_index='str', asof=asof)
+    if s is not None and not s.empty:
+        idx = pd.to_datetime(s.index, errors='coerce')
+        keep = pd.notna(idx)
+        s = s[keep]
+        if s.empty:
+            return s
+        s.index = idx[keep].strftime('%Y-%m-%d')
+        s.name = series_id
     return s
+
+
+def _safe(asof, error):
+    """统一出口：数据不可用时 z=0 + NEUTRAL，并写一条带 error 的 latents 记录。"""
+    result = {'engine_id': ENGINE_ID, 'z_score': 0.0, 'direction': 'NEUTRAL',
+              'loadings': {}, 'raw': {}, 'error': error}
+    save_engine_result(asof, ENGINE_ID, 0.0, 'NEUTRAL', {}, {})
+    return result
 
 
 def compute_engine(asof: str) -> dict:
@@ -30,78 +44,67 @@ def compute_engine(asof: str) -> dict:
 
     conn = sqlite3.connect(DB_PATH)
     try:
-        walcl = _load_single(conn, 'FED_WALCL', 200)   # 周频：美联储总资产（百万美元）
-        tga   = _load_single(conn, 'TGA_BALANCE', 200) # 日频：财政部TGA（百万美元）
-        rrp   = _load_single(conn, 'RRP_BALANCE', 200) # 日频：逆回购（十亿美元）
-        dxy   = _load_single(conn, 'DXY_PROXY', 200)   # 日频：美元指数
+        # 全部带 asof 截断：回测时只能看到当日及以前的数据，禁止未来泄漏
+        walcl = _load_single(conn, 'FED_WALCL', 200, asof)
+        tga   = _load_single(conn, 'TGA_BALANCE', 200, asof)
+        rrp   = _load_single(conn, 'RRP_BALANCE', 200, asof)
+        dxy   = _load_single(conn, 'DXY_PROXY', 200, asof)
     finally:
         conn.close()
 
-    # 🆕 增加对 dxy 缺失的拦截，防止后续 dropna 把整行数据误杀
-    if len(walcl) < 5 or len(tga) < 5 or len(rrp) < 5 or len(dxy) < 5:
-        result = {'engine_id': ENGINE_ID, 'z_score': 0.0, 'direction': 'NEUTRAL',
-                  'loadings': {}, 'raw': {}, 'error': 'insufficient_data'}
-        save_engine_result(asof, ENGINE_ID, 0.0, 'NEUTRAL', {}, {})
-        return result
+    series = {'FED_WALCL': walcl, 'TGA_BALANCE': tga,
+              'RRP_BALANCE': rrp, 'DXY_PROXY': dxy}
 
-    # ============ 核心改进：时间截面严格对齐 ============
-    # 1. 拼接所有序列，外连接
-    df = pd.concat([walcl, tga, rrp, dxy], axis=1).sort_index()
-    
-    # 2. 丢弃任何包含缺失值的行，找到真正“四个指标都有数据”的最新截面
-    valid_df = df.dropna(subset=['FED_WALCL', 'TGA_BALANCE', 'RRP_BALANCE', 'DXY_PROXY'])
-    
-    if valid_df.empty:
-        # 如果一天都对不齐，直接返回
-        result = {'engine_id': ENGINE_ID, 'z_score': 0.0, 'direction': 'NEUTRAL',
-                  'loadings': {}, 'raw': {}, 'error': 'no_aligned_cross_section'}
-        save_engine_result(asof, ENGINE_ID, 0.0, 'NEUTRAL', {}, {})
-        return result
+    for name, s in series.items():
+        if s is None or s.empty or len(s) < 5:
+            return _safe(asof, 'insufficient_data')
 
-    # 3. 强制跨期校验：如果对齐后的最新日期距离 asof 超过 3 天，拒绝计算！
-    latest_aligned_date = pd.to_datetime(valid_df.index[-1])
-    asof_date = pd.to_datetime(asof)
-    lag_days = (asof_date - latest_aligned_date).days
+    asof_date = pd.to_datetime(asof, errors='coerce')
+    if pd.isna(asof_date):
+        return _safe(asof, 'invalid_asof')
 
-    if lag_days > 15:  # 🆕 放宽到 15 天，兼容周频 WALCL 的发布延迟
-        print(f"  🚨 [CRITICAL] 净流动性时间截面错配！最新对齐日 {latest_aligned_date.strftime('%Y-%m-%d')}，滞后 {lag_days} 天 > 3 天阈值。")
-        print(f"      拒绝使用旧数据拼凑当前流动性，【LIQ引擎强制降级为 UNKNOWN】。")
-        result = {'engine_id': ENGINE_ID, 'z_score': 0.0, 'direction': 'NEUTRAL',
-                  'loadings': {}, 'raw': {}, 'error': 'stale_cross_section'}
-        save_engine_result(asof, ENGINE_ID, 0.0, 'NEUTRAL', {}, {})
-        return result
+    # 逐序列新鲜度：FED_WALCL 是周频（周三），TGA/RRP/DXY 是日频。
+    # 旧逻辑用四序列 inner-join 取"共同日期"，只要有一个序列缺一天（TGA 缺 11-18 这类），
+    # 交集就被推回上一周，asof 一往前走立刻 stale，引擎长期返回 z=0、被概率引擎算作缺失。
+    # 现在每个序列各自判断滞后，再统一日度日历前向填充。
+    for name, s in series.items():
+        lag = (asof_date - pd.to_datetime(s.index[-1])).days
+        if lag > ASOF_MAX_LAG:
+            print(f'  [LIQ] {name} 最新观测 {s.index[-1]}，距 asof 滞后 {lag} 天 '
+                  f'> {ASOF_MAX_LAG} 天窗口')
+            return _safe(asof, 'stale_cross_section')
 
-    # 4. 单位统一：全部转成"十亿美元"
-    valid_df['FED_WALCL_B']   = valid_df['FED_WALCL'] / 1000.0
-    valid_df['TGA_BALANCE_B'] = valid_df['TGA_BALANCE'] / 1000.0
-    valid_df['RRP_BALANCE_B'] = valid_df['RRP_BALANCE']
+    if asof_date < pd.to_datetime(min(s.index[0] for s in series.values())):
+        return _safe(asof, 'insufficient_data')
 
-    # 5. 计算净流动性
-    valid_df['NET_LIQ'] = valid_df['FED_WALCL_B'] - valid_df['TGA_BALANCE_B'] - valid_df['RRP_BALANCE_B']
+    # 统一日度日历 + 前向填充：四个序列都是"存量"指标，as-of 日看到的就是各自最新值
+    raw_frame = pd.DataFrame(series).sort_index()
+    calendar = pd.date_range(start=raw_frame.index[0], end=asof_date, freq='D').strftime('%Y-%m-%d')
+    df = raw_frame.reindex(calendar).ffill()
 
-    # 6. 只用净流动性 + 美元指数作为输入
-    z_input = valid_df[['NET_LIQ', 'DXY_PROXY']].dropna()
+    df['FED_WALCL_B']   = df['FED_WALCL'] / 1000.0
+    df['TGA_BALANCE_B'] = df['TGA_BALANCE'] / 1000.0
+    df['RRP_BALANCE_B'] = df['RRP_BALANCE']
+    df['NET_LIQ'] = df['FED_WALCL_B'] - df['TGA_BALANCE_B'] - df['RRP_BALANCE_B']
+
+    z_input = df[['NET_LIQ', 'DXY_PROXY']].dropna()
 
     if len(z_input) < 20:
-        result = {'engine_id': ENGINE_ID, 'z_score': 0.0, 'direction': 'NEUTRAL',
-                  'loadings': {}, 'raw': {}, 'error': 'insufficient_data'}
-        save_engine_result(asof, ENGINE_ID, 0.0, 'NEUTRAL', {}, {})
-        return result
+        return _safe(asof, 'insufficient_data')
 
-    # 7. 用 DXY 作为锚定
     z, loadings = pca_reduce(z_input, sign_anchor_col='DXY_PROXY', sign_expected=1.0)
     direction = classify_direction(z, pos_label='TIGHTENING', neg_label='EASING')
 
-    # 8. 详细输出
     raw = {
-        'NET_LIQ_十亿': round(float(valid_df['NET_LIQ'].iloc[-1]), 2),
-        'WALCL_十亿': round(float(valid_df['FED_WALCL_B'].iloc[-1]), 2),
-        'TGA_十亿': round(float(valid_df['TGA_BALANCE_B'].iloc[-1]), 2),
-        'RRP_十亿': round(float(valid_df['RRP_BALANCE_B'].iloc[-1]), 2),
-        'DXY': round(float(valid_df['DXY_PROXY'].iloc[-1]), 4),
-        'Aligned_Date': valid_df.index[-1], 
-        'NET_LIQ_5d_change': round(float(valid_df['NET_LIQ'].iloc[-1] - valid_df['NET_LIQ'].iloc[-6]), 2) if len(valid_df) >= 6 else 0,
-        'NET_LIQ_20d_change': round(float(valid_df['NET_LIQ'].iloc[-1] - valid_df['NET_LIQ'].iloc[-21]), 2) if len(valid_df) >= 21 else 0,
+        'NET_LIQ_十亿': round(float(df['NET_LIQ'].iloc[-1]), 2),
+        'WALCL_十亿': round(float(df['FED_WALCL_B'].iloc[-1]), 2),
+        'TGA_十亿': round(float(df['TGA_BALANCE_B'].iloc[-1]), 2),
+        'RRP_十亿': round(float(df['RRP_BALANCE_B'].iloc[-1]), 2),
+        'DXY': round(float(df['DXY_PROXY'].iloc[-1]), 4),
+        'Aligned_Date': df.index[-1],
+        'NET_LIQ_5d_change': round(float(df['NET_LIQ'].iloc[-1] - df['NET_LIQ'].iloc[-6]), 2) if len(df) >= 6 else 0,
+        'NET_LIQ_20d_change': round(float(df['NET_LIQ'].iloc[-1] - df['NET_LIQ'].iloc[-21]), 2) if len(df) >= 21 else 0,
+        'source_latest': {k: s.index[-1] for k, s in series.items()},
     }
     save_engine_result(asof, ENGINE_ID, z, direction, loadings, raw)
 

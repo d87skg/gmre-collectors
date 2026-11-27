@@ -88,13 +88,26 @@ def apply_micro_penalty(posteriors, asof, stress_count, frag_score):
 
 def evaluate_probability(asof: str) -> dict:
     # ============ 1. 拉取引擎输入 ============
+    # 必须按本次运行自己的 asof 取快照，不能用 MAX(asof_date)：
+    # 库里只要存在一条日期被污染的记录（如 U+2011 的 '2026‑11‑26'），
+    # 它按字节序永远大于所有 ASCII 日期，MAX 会一直指向那行坏数据。
+    # 若 asof 当天没有快照，则回退到 <= asof 的最近一个（仍严格不读未来）。
     conn = sqlite3.connect(DB_PATH)
     try:
         df = pd.read_sql_query(
-            "SELECT engine_id, z_score FROM engine_latents "
-            "WHERE asof_date = (SELECT MAX(asof_date) FROM engine_latents)",
-            conn
+            "SELECT engine_id, z_score FROM engine_latents WHERE asof_date = ?",
+            conn, params=(asof,)
         )
+        latent_asof = asof
+        if df.empty:
+            latent_asof = conn.execute(
+                "SELECT MAX(asof_date) FROM engine_latents WHERE asof_date <= ?",
+                (asof,)).fetchone()[0]
+            if latent_asof:
+                df = pd.read_sql_query(
+                    "SELECT engine_id, z_score FROM engine_latents WHERE asof_date = ?",
+                    conn, params=(latent_asof,)
+                )
     finally:
         conn.close()
 
@@ -180,6 +193,7 @@ def evaluate_probability(asof: str) -> dict:
         'optional_inputs': OPTIONAL_INPUTS,
         'not_required_inputs': NOT_REQUIRED_INPUTS,
         'actual_inputs_used': actual_engines,
+        'latent_snapshot_asof': latent_asof,
         'missing_inputs': missing_engines,
         'input_health': input_health,
         'decision_eligible': decision_eligible,
@@ -197,6 +211,7 @@ def evaluate_probability(asof: str) -> dict:
     print(f"    OPTIONAL_INPUTS           : {OPTIONAL_INPUTS}")
     print(f"    NOT_REQUIRED_INPUTS       : {NOT_REQUIRED_INPUTS}")
     print(f"    ACTUAL_INPUTS_USED        : {actual_engines}")
+    print(f"    LATENT_SNAPSHOT_ASOF      : {latent_asof}")
     print(f"    MISSING_INPUTS            : {missing_engines if missing_engines else 'NONE'}")
     print(f"    INPUT_DEPENDENCY_SOURCE   : SOURCE_CODE_VERIFIED")
     print(f"    INPUT_HEALTH              : {input_health}")

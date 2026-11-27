@@ -141,6 +141,18 @@ def fetch_treasury_daily_tga():
         print(f"  ✅ TGA_DAILY: {count} 行 (最新 {parsed[-1][0]})", flush=True)
     else:
         print(f"  ⏭️ TGA_DAILY 无新增。", flush=True)
+        
+    # 🆕 新增：将最新的 TGA_DAILY 数据同步缝合到 TGA_BALANCE 主序列中
+    if parsed:
+        latest_date = parsed[-1][0]
+        latest_val = parsed[-1][1]
+        try:
+            # 强制写入最新数据到 TGA_BALANCE
+            _append('TGA_BALANCE', latest_date, latest_val, 'treasury_fiscal_data', unit='million_usd')
+            print(f"  🔗 [缝合] 已将最新 TGA_DAILY ({latest_date}) 同步至 TGA_BALANCE", flush=True)
+        except Exception as e:
+            print(f"  ❌ [缝合] TGA_BALANCE 同步失败: {e}", flush=True)
+
     return count
 
 def fetch_nyfed_rrp():

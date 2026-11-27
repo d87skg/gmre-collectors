@@ -97,15 +97,41 @@ def _read_current_state(conn, asof):
 
 
 def _read_risk_gate(conn, asof):
-    """🆕 修复：绝对不自己重算，直接读取 run_v4.py 落库的最终结果"""
+    """读 run_v4.py 落库的最终 gate 结果。
+
+    主路径：predictions_log 表（run_v4 实际写入位置）
+      列名: forecast_asof / gate_status
+    后备：daily_summary 表（若存在旧格式）
+    都不命中才返回 UNKNOWN，并打印诊断。
+    """
+    # 主路径：predictions_log
+    try:
+        r = conn.execute(
+            "SELECT gate_status FROM predictions_log "
+            "WHERE forecast_asof = ? "
+            "ORDER BY run_timestamp DESC LIMIT 1",
+            (asof,)
+        ).fetchone()
+        if r and r[0]:
+            return r[0]
+        print(f"[CALIB][WARN] predictions_log 中 forecast_asof={asof} 无 gate_status 记录", flush=True)
+    except Exception as e:
+        print(f"[CALIB][WARN] 读取 predictions_log.gate_status 失败: {e}", flush=True)
+
+    # 后备：daily_summary（如果历史数据里有）
     try:
         r = conn.execute(
             "SELECT risk_gate FROM daily_summary WHERE asof_date=?",
             (asof,)
         ).fetchone()
-        return r[0] if r else 'UNKNOWN'
+        if r and r[0]:
+            print(f"[CALIB][INFO] 从 daily_summary.risk_gate 回退取到 {r[0]}", flush=True)
+            return r[0]
     except Exception:
-        return 'UNKNOWN'
+        pass  # daily_summary 不存在是正常情况，不打印
+
+    print(f"[CALIB][WARN] asof={asof} 所有路径都取不到 gate，返回 UNKNOWN", flush=True)
+    return 'UNKNOWN'
 
 
 def log_today(asof: str = None) -> dict:
@@ -138,8 +164,8 @@ def log_today(asof: str = None) -> dict:
         print(f"  Calibration Log - {asof}")
         print(f"{'='*60}")
         print(f"  Regime:        {state['regime']}")
-        print(f"  P(R4+R5):      {state['p_high_risk']*100:.2f}%" if state['p_high_risk'] else "  P(R4+R5):      N/A")
-        print(f"  Fragility:     {state['fragility_level']} ({state['fragility_score']})" if state['fragility_score'] else "  Fragility:     N/A")
+        print(f"  P(R4+R5):      {state['p_high_risk']*100:.2f}%" if state['p_high_risk'] is not None else "  P(R4+R5):      N/A")
+        print(f"  Fragility:     {state['fragility_level']} ({state['fragility_score']})" if state['fragility_score'] is not None else "  Fragility:     N/A")
         print(f"  Primary Shock: {state['shock_primary']}")
         print(f"  Stress:        {state['stress_overall']}")
         print(f"  Risk Gate:     {gate}")
@@ -200,7 +226,8 @@ def evaluate_outcomes() -> dict:
                 if brier is not None:
                     results['brier_scores'].append(brier)
 
-                print(f"  {asof}: P(high)={p_hr*100:.1f}% | 实际30D={ret_30d*100:+.2f}% | Brier={brier:.4f}" if brier is not None else f"  {asof}: 无预测数据")
+                # 日志明确打印二元标签（事件=0 或 1），证明 Brier 是基于事件计算的
+                print(f"  {asof}: P(high)={p_hr*100:.1f}% | 实际30D={ret_30d*100:+.2f}% | 事件={actual_event} | Brier={brier:.4f}" if brier is not None else f"  {asof}: 无预测数据")
 
         conn.commit()
 
@@ -243,9 +270,9 @@ def show_history() -> None:
 
         for row in rows:
             asof, regime, p_hr, frag, gate, ret, brier = row
-            p_str = f"{p_hr*100:.1f}%" if p_hr else "N/A"
-            ret_str = f"{ret*100:+.2f}%" if ret else "未评估"
-            brier_str = f"{brier:.4f}" if brier else "-"
+            p_str = f"{p_hr*100:.1f}%" if p_hr is not None else "N/A"
+            ret_str = f"{ret*100:+.2f}%" if ret is not None else "未评估"
+            brier_str = f"{brier:.4f}" if brier is not None else "-"
             print(f"{asof:12s} {str(regime or 'N/A'):8s} {p_str:>10s} {str(frag or 'N/A'):>12s} {str(gate or 'N/A'):>8s} {ret_str:>10s} {brier_str:>8s}")
 
         print(f"{'='*100}\n")

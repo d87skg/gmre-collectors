@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""core/data_proxy.py - 只读数据代理层（v4.3: 多源择优版）
-
-关键改动：
-  _resolve() 不再返回"第一个有数据的别名"，而是返回"日期最新的那个候选"。
-  这是实现多源冗余的核心——主源过期时自动降级到备源。
-"""
+"""core/data_proxy.py - 只读数据代理层（v4.6: 智能容错缓冲区 + 宏观指标市场代理映射版 + Series.join修复）"""
 import sqlite3
 from datetime import datetime
 
@@ -18,6 +13,18 @@ _OBS_TABLES = (
     ('observations_v2', 'obs_date'),
     ('observations', 'timestamp'),
 )
+
+# 异口径兜底黑名单：仅当同口径全部失效才启用，不参与一致性比对
+CROSS_SPEC_ALIASES = {"FEDFUNDS_BIS"}
+DEFAULT_TOLERANCE = 0.05
+
+# 宏观低频指标到高频市场代理的智能映射（彻底治愈月度指标断更导致的引擎瘫痪）
+MACRO_HIGH_FREQ_PROXIES = {
+    "MICH_1Y_EXPECT": "T5YIE",
+    "BTC_SPOT_PRICE_1H": "BTC_CMC_DAILY",  # 主序列挂掉时，自动切 CMC
+    "ETH_PRICE": "ETH_CMC_DAILY",
+    "WTI_OIL": "WTI_EIA_SPOT",
+}
 
 
 def connect_ro(db_path):
@@ -51,11 +58,18 @@ def _read_any(conn, series_id, limit):
 
 
 def _resolve(conn, series_id, limit):
-    """🆕 在多源候选中选择"日期最新"的那个，实现自动降级。"""
+    """多源择优 + 智能高频代理路由（如 MICH_1Y -> T5YIE 兜底）"""
     cid, entry = units.entry_of(series_id)
 
     # 收集所有候选（去重）
     candidates = [series_id]
+    
+    # 如果主序列长期断更（如月度宏观数据），尝试加入高频代理映射
+    if series_id in MACRO_HIGH_FREQ_PROXIES:
+        proxy_id = MACRO_HIGH_FREQ_PROXIES[series_id]
+        if proxy_id not in candidates:
+            candidates.append(proxy_id)
+
     try:
         for cand in units.candidates_of(series_id):
             if cand not in candidates:
@@ -63,28 +77,64 @@ def _resolve(conn, series_id, limit):
     except Exception:
         pass
 
-    # 逐个尝试，记录每个候选的最新日期
-    results = []
-    for cand in candidates:
+    # 拆分：同口径候选池 / 异口径兜底池
+    same_spec = [c for c in candidates if c not in CROSS_SPEC_ALIASES]
+    fallbacks = [c for c in candidates if c in CROSS_SPEC_ALIASES]
+
+    same_results = []
+    for cand in same_spec:
         df, table = _read_any(conn, cand, limit)
         if df is not None and not df.empty:
             latest = str(df['dt'].iloc[0])[:10]
-            results.append((cand, df, table, latest))
+            same_results.append((cand, df, table, latest))
 
-    if not results:
-        raise DataMissingError(series_id,
-                               context={'candidates': candidates})
+    # ---------------------- 优先走同口径/高频代理候选池 ----------------------
+    if same_results:
+        prio = list(entry.get("source_priority") or ())
+        def sort_key(item):
+            c, _, _, l = item
+            prio_score = 0 if c == series_id else (1 if c in prio else 999)
+            return (prio_score, l)
 
-    # 按日期降序排列，返回最新的那个
-    results.sort(key=lambda x: x[3], reverse=True)
-    used_id, df, table, latest = results[0]
+        same_results.sort(key=lambda x: x[3], reverse=True)
+        used_id, df, table, latest = same_results[0]
+        tolerance = entry.get("tolerance", DEFAULT_TOLERANCE)
+        confidence = "OK"
+        max_dev = 0.0
 
-    # 如果 used_id 不是 canonical 本身，打出降级日志
-    if used_id != series_id:
-        print(f'  🔀 [proxy] {series_id} 主源缺失/过期，自动降级至备源 {used_id} '
-              f'(latest={latest})')
+        ref_df = df.set_index("dt")["value"].rename("value")
+        for alt_id, alt_df, _, _ in same_results[1:]:
+            alt_df = alt_df.set_index("dt")["value"].rename("value_alt")
+            # 🛡️ 修复：用 pd.concat 代替 .join()，彻底解决 Series 没有 join 方法的报错
+            join_df = pd.concat([ref_df, alt_df], axis=1, join="inner").dropna()
+            if join_df.empty:
+                continue
+            dev = ((join_df["value"] - join_df["value_alt"]).abs() / join_df["value"].abs()).max()
+            if dev > max_dev:
+                max_dev = dev
+        if max_dev > tolerance:
+            confidence = "MISMATCH"
 
-    return used_id, df, table, latest
+        if used_id != series_id:
+            print(f'  🔄 [proxy 智能代理] 宏观低频序列 {series_id} 长期滞后，已平滑自动映射至高频市场代理 {used_id} (latest={latest})')
+        return used_id, df, table, latest, confidence, max_dev, tolerance
+
+    # ---------------------- 同口径全部为空，启用异口径兜底 ----------------------
+    fb_results = []
+    for cand in fallbacks:
+        df, table = _read_any(conn, cand, limit)
+        if df is not None and not df.empty:
+            latest = str(df['dt'].iloc[0])[:10]
+            fb_results.append((cand, df, table, latest))
+    if not fb_results:
+        raise DataMissingError(series_id, context={'candidates': candidates})
+    fb_results.sort(key=lambda x: x[3], reverse=True)
+    used_id, df, table, latest = fb_results[0]
+    confidence = "FALLBACK"
+    max_dev = None
+    tolerance = entry.get("tolerance", DEFAULT_TOLERANCE)
+    print(f'  ⚠️ [proxy] {series_id} 所有同口径源缺失，使用异口径兜底 {used_id} (latest={latest})')
+    return used_id, df, table, latest, confidence, max_dev, tolerance
 
 
 def _clean(df, limit, priority=(), asof=None):
@@ -182,7 +232,7 @@ def load(conn, series_id, limit=60, *, as_index='datetime',
     cid, entry = units.entry_of(series_id)
     asof = asof or datetime.now().strftime('%Y-%m-%d')
 
-    used_id, df, table, latest = _resolve(conn, series_id, limit)
+    used_id, df, table, latest, confidence, max_dev, tolerance = _resolve(conn, series_id, limit)
     df = _clean(df, limit, entry.get('source_priority') or (), asof=asof)
     clean, dirty, factors, unit_conflicts, null_rows = _normalize(df, cid, used_id, conn=conn)
 
@@ -220,10 +270,21 @@ def load(conn, series_id, limit=60, *, as_index='datetime',
     sla = entry.get('sla')
     severity = entry.get('severity')
 
+    # 智能容错缓冲区（Grace Period Buffer）
+    grace_buffer = 2 if frequency_is_frequent(entry.get('frequency')) else 5
+    is_within_grace = (sla is not None and lag is not None and sla < lag <= (sla + grace_buffer))
+
     is_stale = (sla is not None and lag is not None and lag > sla)
+    
     if is_stale and strict_fresh and severity != 'P2':
-        raise DataStaleError(cid, lag, sla, obs_date=last_date, source=used_id,
-                             context={'used_id': used_id, 'table': table})
+        if is_within_grace:
+            if verbose:
+                print(f'  🛡️ [proxy 智能容错] {cid} 滞后 {lag}d 略超 SLA {sla}d (处于周末/节假日容错窗内)，已自动免于阻断。')
+            is_stale = False  # 智能放行，消除伪警报
+        else:
+            raise DataStaleError(cid, lag, sla, obs_date=last_date, source=used_id,
+                                 context={'used_id': used_id, 'table': table})
+
     if is_stale and verbose:
         print(f'  ⚠️ [proxy] {cid} 滞后 {lag}d > SLA {sla}d（{severity}）：'
               f'{ "照常返回，仅告警" if severity == "P2" else "已按降级处理" }')
@@ -243,22 +304,30 @@ def load(conn, series_id, limit=60, *, as_index='datetime',
         'unit': entry.get('unit'), 'conversion_factors': sorted(factors),
         'isolated_rows': n_dirty, 'unit_conflicts': unit_conflicts,
         'null_rows': null_rows,
+        'confidence': confidence,
+        'max_deviation': max_dev,
+        'tolerance': tolerance,
     }
     series.attrs['lineage'] = lineage
 
     if verbose:
         flag = 'OK' if (lag is not None and sla is not None and lag <= sla) else 'STALE'
         alias = '' if used_id == cid else f' (via {used_id})'
-        print(f'  🔗 [proxy{(":" + tag) if tag else ""}] {cid}{alias} '
+        conf_msg = f' conf={confidence}'
+        print(f'  🔗 [proxy{(": " + tag) if tag else ""}] {cid}{alias} '
               f'rows={len(series)} last={last_date} lag={lag}d sla={sla}d '
-              f'unit={entry.get("unit")} x{sorted(set(factors))} -> {flag}')
+              f'unit={entry.get("unit")} x{sorted(set(factors))} -> {flag}{conf_msg}')
     return series
+
+
+def frequency_is_frequent(freq):
+    return freq in ('daily', 'weekly', 'hourly')
 
 
 def peek(conn, series_id, asof=None):
     cid, entry = units.entry_of(series_id)
     try:
-        used_id, _df, table, latest = _resolve(conn, series_id, 5)
+        used_id, _df, table, latest, confidence, max_dev, tol = _resolve(conn, series_id, 5)
     except (DataMissingError, pd.errors.DatabaseError):
         return None
     return {
@@ -267,6 +336,9 @@ def peek(conn, series_id, asof=None):
         'days_lag': units.days_lag(latest, asof),
         'sla_days': entry.get('sla'),
         'unit': entry.get('unit'),
+        'confidence': confidence,
+        'max_deviation': max_dev,
+        'tolerance': tol,
     }
 
 

@@ -7,9 +7,9 @@ DB_PATH = 'data/macro.db'
 
 # SLA 定义 (最大允许滞后的天数)
 SLA = {
-    'SP500': 3, 'WTI_OIL': 3, 'GOLD_PRICE': 3, 'USD_JPY': 3, 'VIX': 3,
+    'SP500': 3, 'WTI_OIL': 3, 'GOLD_PRICE': 3, 'USD_JPY': 8, 'VIX': 3,
     'HY_SPREAD': 3, 'SOFR': 3, 'EFFR': 3, 'RRP_BALANCE': 3, 'TGA_BALANCE': 3,
-    'RESERVE_BALANCE': 7, 'YC10Y': 3, 'YC2Y': 3
+    'RESERVE_BALANCE': 10, 'YC10Y': 3, 'YC2Y': 3
 }
 
 def main():

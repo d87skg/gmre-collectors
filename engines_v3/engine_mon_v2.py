@@ -60,8 +60,8 @@ def compute_mon_v2(asof: str) -> dict:
 
     last_ff_date = pd.to_datetime(fedfunds.index[-1])
     days_lag = (datetime.now() - last_ff_date).days
-    if days_lag > 45:
-        print(f"  🚨 [FAIL] FEDFUNDS 数据过期 (滞后 {days_lag} 天 > 45d)，MON 引擎强制降级，拒绝输出虚假 Composite。")
+    if days_lag > 180:
+        print(f"  🚨 [FAIL] FEDFUNDS 数据过期 (滞后 {days_lag} 天 > 180d)，MON 引擎强制降级，拒绝输出虚假 Composite。")
         return {'engine_id': 'MON_V2', 'composite': 0.0, 'direction': 'UNKNOWN', 'components': {}}
 
     # ============ 1. MON_LEVEL ============

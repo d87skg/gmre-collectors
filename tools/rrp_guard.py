@@ -1,13 +1,13 @@
 """
 rrp_guard.py
 ============================================================
-RRP 双源对齐 + 分歧熔断 + 下游门控（最终洁净版）
-
+RRP 双源对齐 + 分歧熔断 + 下游门控 GMRE4.2-P0-FIX
 核心原则：
-  1. NYFed 是唯一真理源（实时，T+0）
-  2. FRED 只是记录用的参照物（T+1~T+3 延迟）
-  3. 只要 NYFed 可用，强制返回 OK，不允许 FRED 干扰主源
-  4. 只有 NYFed 过期/缺失，才走降级链路
+ 1. NYFed 是唯一真理源（实时，T+0）
+ 2. FRED 只是记录用的参照物（T+1~T+3 延迟）
+ 3. 只要 NYFed 可用，强制返回 OK，不允许 FRED 干扰主源
+ 4. 只有 NYFed 过期/缺失，才走降级链路
+ 5. GMRE4.2-P0-FIX: 增加asof支持历史回测；DIVERGENCE状态落地；FRED降级校验新鲜度
 ============================================================
 """
 from __future__ import annotations
@@ -27,16 +27,10 @@ from core import data_proxy
 from core.errors import DataError
 
 
-# ============================================================
-# 配置
-# ============================================================
-# 阶段 3 第三步：**生产库绝对路径已删除**。
-# 旧值 r"D:\HGZC\data\macro.db" 让沙盒里跑这个工具时默认去读生产库
-# （读污染 + 审计行号漂移）。现在一律：环境变量 -> 本仓库 data/macro.db。
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DB_PATH = os.environ.get('GMRE_DB_PATH',
-                                 os.path.join(BASE_DIR, 'data', 'macro.db'))
-RRP_LOAD_LIMIT = 4000    # 观测日数上限（旧实现全量读，这里给足历史覆盖）
+                                os.path.join(BASE_DIR, 'data', 'macro.db'))
+RRP_LOAD_LIMIT = 4000
 DEFAULT_FRED_SERIES = "RRP_BALANCE"
 DEFAULT_NYFED_SERIES = "RRP_NYFED"
 
@@ -46,9 +40,6 @@ DEFAULT_STALE_DAYS = 4
 DEFAULT_LAG_INFO_DAYS = 1
 
 
-# ============================================================
-# 数据结构
-# ============================================================
 class RRPStatus(Enum):
     OK = "OK"
     TIME_LAG = "TIME_LAG"
@@ -99,21 +90,11 @@ class RRPGuardResult:
         }
 
 
-# ============================================================
-# 数据库加载
-# ============================================================
-def _load_series_from_db(conn, series_name: str) -> pd.DataFrame:
-    """取数走 core.data_proxy（阶段 3 第三步接管）。
-
-    旧实现是裸 `SELECT timestamp, value FROM observations ORDER BY timestamp`，
-    直接读 legacy 表、不做量纲校验、不做别名归一——`RRPONTSYD` 那 19 行百万级脏值
-    会原样返回，双源分歧因此永远算错。
-    `strict_fresh=False`：本工具自己有 `_determine_status(stale_days=...)` 的陈旧判定，
-    不在代理层重复阻断（避免"同一件事两处判"）。
-    """
+def _load_series_from_db(conn, series_name: str, asof_dt: Optional[date] = None) -> pd.DataFrame:
+    # GMRE4.2-P0-FIX: asof_dt 历史时间截断
     try:
         s = data_proxy.load(conn, series_name, RRP_LOAD_LIMIT,
-                            as_index='str', strict_fresh=False, verbose=False)
+                            as_index='str', strict_fresh=False, verbose=False, asof=asof_dt.isoformat() if asof_dt else None)
     except DataError as e:
         print(f'  ⚠️ [rrp_guard] {series_name} 取数被代理层拒绝：{e}')
         return pd.DataFrame(columns=["date", "value"])
@@ -124,13 +105,12 @@ def _load_series_from_db(conn, series_name: str) -> pd.DataFrame:
     df.columns = ["date", "value"]
     df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.date
     df = df.dropna(subset=["date", "value"])
+    if asof_dt is not None:
+        df = df[df["date"] <= asof_dt]
     df = df.drop_duplicates(subset=["date"], keep="last")
     return df[["date", "value"]].reset_index(drop=True)
 
 
-# ============================================================
-# 对齐 & 检查
-# ============================================================
 def _align_sources(fred_df: pd.DataFrame, nyfed_df: pd.DataFrame) -> pd.DataFrame:
     if fred_df.empty or nyfed_df.empty:
         return pd.DataFrame(columns=["date", "fred", "nyfed"])
@@ -150,32 +130,33 @@ def _check_divergence(merged: pd.DataFrame, recent_n: int):
 
 
 def _determine_status(fred_df, nyfed_df, max_div, divergence_threshold,
-                      stale_days, lag_info_days, today=None):
-    if today is None:
-        today = date.today()
-
-    # 1. 双源全无数据
+                      stale_days, lag_info_days, today: date):
+    """GMRE4.2-P0-FIX: 落地DIVERGENCE；FRED过期校验"""
     if fred_df.empty and nyfed_df.empty:
         return RRPStatus.MISSING
 
-    # 2. 核心原则：只要 NYFed 有数据且未过期，直接返回 OK
+    nyfed_latest_date = nyfed_df["date"].iloc[-1] if not nyfed_df.empty else None
+    fred_latest_date = fred_df["date"].iloc[-1] if not fred_df.empty else None
+
+    # NYFed有效
     if not nyfed_df.empty:
-        nyfed_latest_date = nyfed_df["date"].iloc[-1]
-        if (today - nyfed_latest_date).days > stale_days:
+        nyfed_age = (today - nyfed_latest_date).days
+        if nyfed_age > stale_days:
             return RRPStatus.STALE
-        # NYFed 可用，强制直接 OK（忽略 FRED 的任何偏差）
+        # 双源同时存在，检查分歧
+        if not fred_df.empty and max_div is not None and max_div > divergence_threshold:
+            return RRPStatus.DIVERGENCE
         return RRPStatus.OK
 
-    # 3. NYFed 缺失，降级检查 FRED
+    # NYFed缺失，降级FRED
     if fred_df.empty:
         return RRPStatus.MISSING
-
+    fred_age = (today - fred_latest_date).days
+    if fred_age > stale_days:
+        return RRPStatus.STALE
     return RRPStatus.TIME_LAG
 
 
-# ============================================================
-# 主入口
-# ============================================================
 def run_rrp_guard(
     db_path: str = DEFAULT_DB_PATH,
     fred_series: str = DEFAULT_FRED_SERIES,
@@ -185,19 +166,19 @@ def run_rrp_guard(
     stale_days: int = DEFAULT_STALE_DAYS,
     lag_info_days: int = DEFAULT_LAG_INFO_DAYS,
     today: Optional[date] = None,
+    asof: Optional[date] = None,  # GMRE4.2-P0-FIX 历史回测入参
     verbose: bool = True,
 ) -> RRPGuardResult:
-    if today is None:
-        today = date.today()
+    # GMRE4.2-P0-FIX: asof优先；today作为回退
+    effective_ref_date = asof if asof is not None else (today if today is not None else date.today())
 
     fred_df = pd.DataFrame(columns=["date", "value"])
     nyfed_df = pd.DataFrame(columns=["date", "value"])
 
     if Path(db_path).exists():
-        # 阶段 3 第三步：sqlite3.connect 已从本模块彻底移除，连接由代理层提供（只读）
         with data_proxy.connect_ro(db_path) as conn:
-            fred_df = _load_series_from_db(conn, fred_series)
-            nyfed_df = _load_series_from_db(conn, nyfed_series)
+            fred_df = _load_series_from_db(conn, fred_series, asof_dt=effective_ref_date)
+            nyfed_df = _load_series_from_db(conn, nyfed_series, asof_dt=effective_ref_date)
 
     merged = _align_sources(fred_df, nyfed_df)
     max_div, recent_subset = _check_divergence(merged, recent_n)
@@ -207,27 +188,24 @@ def run_rrp_guard(
     nyfed_value = float(nyfed_df["value"].iloc[-1]) if not nyfed_df.empty else None
     nyfed_date = nyfed_df["date"].iloc[-1] if not nyfed_df.empty else None
 
-    # 主源选择：强制优先 NYFed
-    if nyfed_value is not None:
+    # GMRE4.2-P0-FIX: NYFed过期时不继续强行使用NYFed作为primary
+    primary_value = None
+    primary_source = "NONE"
+    status = _determine_status(fred_df, nyfed_df, max_div, divergence_threshold,
+                                stale_days, lag_info_days, effective_ref_date)
+
+    if nyfed_value is not None and status not in (RRPStatus.STALE, RRPStatus.MISSING):
         primary_value = nyfed_value
         primary_source = "NYFED"
-    elif fred_value is not None:
+    elif fred_value is not None and status not in (RRPStatus.STALE, RRPStatus.MISSING):
         primary_value = fred_value
         primary_source = "FRED"
-    else:
-        primary_value = None
-        primary_source = "NONE"
 
     lag_days = None
     if fred_date is not None and nyfed_date is not None:
         lag_days = (nyfed_date - fred_date).days
 
-    status = _determine_status(
-        fred_df=fred_df, nyfed_df=nyfed_df, max_div=max_div,
-        divergence_threshold=divergence_threshold,
-        stale_days=stale_days, lag_info_days=lag_info_days, today=today,
-    )
-
+    # GMRE4.2-P0-FIX 完整状态映射下游动作
     if status == RRPStatus.OK:
         action = DownstreamAction.PROCEED
         allow = True
@@ -236,10 +214,14 @@ def run_rrp_guard(
         action = DownstreamAction.PROCEED
         allow = True
         msg = f"RRP 降级 (NYFed 缺失, 使用 FRED={primary_value:.3f})"
+    elif status == RRPStatus.DIVERGENCE:
+        action = DownstreamAction.OBSERVE
+        allow = True
+        msg = f"⚠️ RRP双源分歧超阈值，进入观测模式 (max_div={max_div*100:.2f}%)"
     elif status == RRPStatus.STALE:
         action = DownstreamAction.BLOCK
         allow = False
-        msg = f"⛔ RRP NYFed 数据过期 ({nyfed_date})，下游阻断"
+        msg = f"⛔ RRP 数据源过期，下游阻断"
     else:  # MISSING
         action = DownstreamAction.BLOCK
         allow = False
@@ -247,7 +229,7 @@ def run_rrp_guard(
 
     result = RRPGuardResult(
         status=status,
-        asof=nyfed_date or fred_date,
+        asof=effective_ref_date,
         primary_value=primary_value,
         primary_source=primary_source,
         fred_value=fred_value,
@@ -269,7 +251,6 @@ def run_rrp_guard(
 
     if verbose:
         _log_result(result, recent_subset)
-
     return result
 
 
@@ -309,7 +290,7 @@ def _log_result(result, recent_subset):
 
 
 def _parse_args():
-    p = argparse.ArgumentParser(description="RRP 双源对齐 + 分歧熔断 + 下游门控")
+    p = argparse.ArgumentParser(description="RRP 双源对齐 + 分歧熔断 + 下游门控 GMRE4.2-P0-FIX")
     p.add_argument("--db", default=DEFAULT_DB_PATH)
     p.add_argument("--fred-series", default=DEFAULT_FRED_SERIES)
     p.add_argument("--nyfed-series", default=DEFAULT_NYFED_SERIES)
@@ -317,6 +298,7 @@ def _parse_args():
     p.add_argument("--recent-n", type=int, default=DEFAULT_RECENT_N)
     p.add_argument("--stale-days", type=int, default=DEFAULT_STALE_DAYS)
     p.add_argument("--lag-info-days", type=int, default=DEFAULT_LAG_INFO_DAYS)
+    p.add_argument("--asof", default=None, help="历史回测日期 YYYY-MM-DD")
     p.add_argument("--json", action="store_true")
     p.add_argument("--quiet", action="store_true")
     return p.parse_args()
@@ -324,10 +306,12 @@ def _parse_args():
 
 def main() -> int:
     args = _parse_args()
+    asof_dt = date.fromisoformat(args.asof) if args.asof else None
     result = run_rrp_guard(
         db_path=args.db, fred_series=args.fred_series, nyfed_series=args.nyfed_series,
         divergence_threshold=args.threshold, recent_n=args.recent_n,
         stale_days=args.stale_days, lag_info_days=args.lag_info_days,
+        asof=asof_dt,
         verbose=not args.quiet and not args.json,
     )
     if args.json:
