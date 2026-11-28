@@ -7,3 +7,16 @@ __pycache__/
 .DS_Store.env 
 .vs/ 
 data/macro.db 
+
+# ---- 含密钥的 bat（禁止入库）----
+auto_daily.bat
+run_and_save_log.bat
+
+# ---- 运行时产物 ----
+logs/
+output/
+reports/
+_fix_backup_*/
+migrations/_backup/
+*.log
+scan_report.txt
